@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "command-r7b-arabic-mlx-fast"
+version = "0.1.0"
+description = "Extreme Apple Silicon MLX & Metal inference engine for Cohere Command R7B Arabic (8 GB RAM safe, 2-matmul parallel-block fusion, custom Metal kernels, active bilingual vocab slicing)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Medhat Mohammed"}]
+dependencies = [
+    "mlx>=0.24.0",
+    "mlx-lm>=0.22.0",
+    "numpy>=1.26.0",
+    "transformers>=4.46.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+r7b-fast = "command_r7b_fast.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
