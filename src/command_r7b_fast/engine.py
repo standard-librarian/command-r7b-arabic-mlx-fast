@@ -7,7 +7,7 @@ import gc
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +18,7 @@ from mlx_lm.models.cache import KVCache, QuantizedKVCache, RotatingKVCache
 from transformers import AutoTokenizer
 
 from .kernels import fast_add_layernorm, fast_layernorm, fast_swiglu_cat, fast_swiglu_only
+from .tools_protocol import format_cohere2_messages, parse_cohere2_output
 from .vocab import build_active_vocab_ids
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -39,6 +40,9 @@ class GenerationResult:
     tok_per_s: float
     active_gpu_mb: float
     peak_gpu_mb: float
+    raw_text: str = ""
+    thinking: str | None = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _make_qlinear(w: mx.array, s: mx.array, b: mx.array, bits: int, group_size: int) -> nn.QuantizedLinear:
@@ -542,10 +546,12 @@ class CommandR7BEngine:
         self._model: FastCohere2Model | None = None
         self._tok: Any = None
         self._eos_ids: set[int] = {255001, 255000}
+        self._end_action_id: int = 255024
         self._prefix_key: str | None = None
         self._prefix_cache: tuple[list[int], list[Any]] | None = None
         self._last_used = 0.0
         self._load_s = 0.0
+        self.prefill_step_size: int = 512
 
     @property
     def is_loaded(self) -> bool:
@@ -563,6 +569,8 @@ class CommandR7BEngine:
         self._tok = AutoTokenizer.from_pretrained(str(self.model_dir))
         self._model = FastCohere2Model(self.model_dir, vocab_tier=self.vocab_tier)
         self._eos_ids = {int(self._tok.eos_token_id), 255001, 255000}
+        end_act = self._tok.convert_tokens_to_ids("<|END_ACTION|>")
+        self._end_action_id = int(end_act) if isinstance(end_act, int) and end_act >= 0 else 255024
         self._load_s = round(time.perf_counter() - t0, 3)
         self._last_used = time.monotonic()
         return self._load_s
@@ -597,26 +605,50 @@ class CommandR7BEngine:
             "peak_gpu_mb": round(mx.get_peak_memory() / (1024 * 1024), 1),
         }
 
-    def _get_prefix_cache_locked(self, system_prompt: str) -> tuple[list[int], list[Any]] | None:
-        if not self.use_prefix_cache or not system_prompt:
+    def _prefill_chunks_locked(self, token_ids: list[int], cache: list[Any], *, need_logits: bool) -> mx.array | None:
+        assert self._model is not None
+        step = max(64, int(self.prefill_step_size))
+        logits = None
+        n = len(token_ids)
+        for off in range(0, n, step):
+            chunk = token_ids[off : off + step]
+            is_last = (off + step) >= n
+            out = self._model(mx.array([chunk], dtype=mx.int32), cache=cache, last_only=True)
+            if is_last and need_logits:
+                logits = out[:, -1, :]
+            else:
+                for c in cache:
+                    if hasattr(c, "keys") and c.keys is not None:
+                        mx.eval(c.keys, c.values)
+                del out
+                mx.clear_cache()
+        return logits
+
+    def _get_prefix_cache_locked(self, prefix_text: str) -> tuple[list[int], list[Any]] | None:
+        if not self.use_prefix_cache or not prefix_text:
             return None
-        if self._prefix_key == system_prompt and self._prefix_cache is not None:
+        if self._prefix_key == prefix_text and self._prefix_cache is not None:
             return self._prefix_cache
-        pfx_text = f"<|START_OF_TURN_TOKEN|><|SYSTEM_TOKEN|>{system_prompt}<|END_OF_TURN_TOKEN|>"
-        pfx_ids = self._tok.encode(pfx_text)
+        # Release previous prefix cache before allocating a new one (8 GB RAM safety)
+        self._prefix_cache = None
+        self._prefix_key = None
+        mx.clear_cache()
+        pfx_ids = self._tok.encode(prefix_text)
         pfx_kv = self._model.make_cache(kv_bits=self.kv_bits)
-        _ = self._model(mx.array([pfx_ids], dtype=mx.int32), cache=pfx_kv, last_only=True)
+        self._prefill_chunks_locked(pfx_ids, pfx_kv, need_logits=False)
         for c in pfx_kv:
             if hasattr(c, "keys") and c.keys is not None:
                 mx.eval(c.keys, c.values)
-        self._prefix_key = system_prompt
+        mx.clear_cache()
+        self._prefix_key = prefix_text
         self._prefix_cache = (pfx_ids, pfx_kv)
         return self._prefix_cache
 
     def chat(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
+        tools: list[dict[str, Any]] | None = None,
         max_tokens: int = 256,
         temperature: float = 0.0,
         top_p: float = 0.9,
@@ -627,9 +659,10 @@ class CommandR7BEngine:
             assert self._model is not None and self._tok is not None
             mx.reset_peak_memory()
 
-            system_msg = next((m["content"] for m in messages if m.get("role") == "system"), "")
-            pfx_cache = self._get_prefix_cache_locked(system_msg)
-            prompt_ids = self._tok.encode(format_cohere_chat(messages))
+            has_tools = bool(tools)
+            prefix_text, full_prompt = format_cohere2_messages(messages, tools=tools)
+            pfx_cache = self._get_prefix_cache_locked(prefix_text)
+            prompt_ids = self._tok.encode(full_prompt)
 
             t0 = time.perf_counter()
             if pfx_cache is not None and len(prompt_ids) > len(pfx_cache[0]) and prompt_ids[: len(pfx_cache[0])] == pfx_cache[0]:
@@ -657,8 +690,9 @@ class CommandR7BEngine:
                     return mx.take_along_axis(sorted_idx, pick[..., None], axis=-1)[..., 0]
                 return mx.random.categorical(scaled)
 
-            # Prefill
-            logits = self._model(mx.array([rem_ids], dtype=mx.int32), cache=cache, last_only=True)[:, -1, :]
+            # Chunked prefill (512-token chunks keep peak GPU RAM flat on 8 GB M1)
+            logits = self._prefill_chunks_locked(rem_ids, cache, need_logits=True)
+            assert logits is not None
             cur_act = _sample(logits)
             mx.eval(cur_act)
             ttft_s = time.perf_counter() - t0
@@ -671,6 +705,8 @@ class CommandR7BEngine:
                 if full_id in self._eos_ids:
                     break
                 out_ids.append(full_id)
+                if has_tools and full_id == self._end_action_id:
+                    break
                 if step + 1 >= max_tokens:
                     break
                 nxt_logits = self._model(mx.array([[full_id]], dtype=mx.int32), cache=cache, last_only=True)[:, -1, :]
@@ -679,7 +715,16 @@ class CommandR7BEngine:
             gen_s = time.perf_counter() - t_g
 
             self._last_used = time.monotonic()
-            text = self._tok.decode(out_ids, skip_special_tokens=True).strip()
+            raw_text = self._tok.decode(out_ids, skip_special_tokens=False)
+            if has_tools:
+                parsed = parse_cohere2_output(raw_text)
+                text = parsed.content
+                thinking = parsed.thinking
+                tool_calls = parsed.tool_calls
+            else:
+                text = self._tok.decode(out_ids, skip_special_tokens=True).strip()
+                thinking = None
+                tool_calls = []
             active_mb = round(mx.get_active_memory() / (1024 * 1024), 1)
             peak_mb = round(mx.get_peak_memory() / (1024 * 1024), 1)
             del cache
@@ -700,4 +745,7 @@ class CommandR7BEngine:
                 tok_per_s=tok_per_s,
                 active_gpu_mb=active_mb,
                 peak_gpu_mb=peak_mb,
+                raw_text=raw_text,
+                thinking=thinking,
+                tool_calls=tool_calls,
             )

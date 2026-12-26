@@ -40,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=18795)
     p_srv.add_argument("--idle-unload", type=float, default=180.0)
+    p_srv.add_argument("--kv-bits", type=int, default=8, help="KV cache bits (8=lossless half-RAM, 4, or 0 for FP16)")
     p_srv.add_argument("--preload", action="store_true")
 
     args = ap.parse_args(argv)
@@ -104,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             idle_unload_s=args.idle_unload,
             preload=args.preload,
+            kv_bits=(args.kv_bits if args.kv_bits and args.kv_bits > 0 else None),
         )
         return 0
 
